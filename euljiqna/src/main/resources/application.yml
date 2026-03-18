@@ -1,0 +1,38 @@
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/euljiqna?serverTimezone=Asia/Seoul
+    username: root
+    password: 5159
+  jpa:
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        format_sql: true
+        dialect: org.hibernate.dialect.MySQL8Dialect
+  jackson:
+    time-zone: Asia/Seoul
+
+server:
+  servlet:
+    encoding:
+      enabled: true
+      force: true
+      charset: UTF-8
+  port: 8080
+
+app:
+  jwt:
+    secret: "CHANGE_THIS_TO_A_LONG_RANDOM_SECRET_32B_MINIMUM________________________________"
+    ttlSeconds: 3600
+
+ollama:
+  baseUrl: http://localhost:11434
+  model: qwen2.5:7b     # llama3.1 등 교체 가능
+
+logging:
+  level:
+    root: INFO
+    org.springframework.web: DEBUG
+    org.springframework.security: DEBUG
+    com.example.euljiqna: DEBUG

@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8" />
+<title>🎙️ STT Live Test (Debug)</title>
+<style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; }
+    #rec { padding: 10px 16px; font-size: 16px; }
+    #status { margin: 8px 0; color: #666; }
+    #subs { white-space: pre-wrap; border: 1px solid #ddd; padding: 12px; border-radius: 8px; min-height: 160px; max-height: 280px; overflow-y: auto; }
+    #meta { font-size: 12px; color:#999; margin-top:6px; }
+</style>
+
+<h1>🎙️ STT 실시간 테스트 (Debug)</h1>
+<button id="rec">🎙️ Start</button>
+<div id="status">대기 중</div>
+<pre id="subs"></pre>
+<div id="meta"></div>
+
+<script>
+    (() => {
+        const WS_URL = 'ws://localhost:8080/ws/stt';
+        const CHUNK_MS = 200;                 // ⬅️ 더 짧은 청크로 latency 개선
+        const MAX_BUFFERED_BYTES = 2_000_000; // ⬅️ WS 버퍼가 2MB 넘으면 해당 청크는 스킵
+        const KEEPALIVE_SEC = 15;
+
+        const btn = document.getElementById('rec');
+        const subs = document.getElementById('subs');
+        const statusEl = document.getElementById('status');
+        const metaEl = document.getElementById('meta');
+
+        let ws, mediaRecorder, micStream;
+        let stopTimeout, keepaliveTimer;
+        let startedAt = 0;
+        let seq = 0, sentBytes = 0, dropped = 0, partials = 0, finals = 0;
+
+        function pickMimeType() {
+            if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) return 'audio/webm;codecs=opus';
+            if (MediaRecorder.isTypeSupported('audio/webm')) return 'audio/webm';
+            return '';
+        }
+
+        function updateMeta(extra='') {
+            const dur = startedAt ? ((performance.now() - startedAt)/1000).toFixed(1) : '0.0';
+            metaEl.textContent =
+                `⏱ ${dur}s | 🔼 seq=${seq}, sent=${(sentBytes/1024).toFixed(1)}KB, dropped=${dropped} | ` +
+                `📝 partial=${partials}, final=${finals}` + (extra ? ` | ${extra}` : '');
+        }
+
+        function scrollSubsToEnd() {
+            subs.scrollTop = subs.scrollHeight;
+        }
+
+        function clearTimers() {
+            if (stopTimeout) { clearTimeout(stopTimeout); stopTimeout = null; }
+            if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
+        }
+
+        function stopMic() {
+            try { mediaRecorder && mediaRecorder.state === 'recording' && mediaRecorder.stop(); } catch {}
+            try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch {}
+            mediaRecorder = null;
+            micStream = null;
+        }
+
+        function safeClose(code=1000, reason='client stop') {
+            stopMic();
+            clearTimers();
+            try { if (ws && ws.readyState === WebSocket.OPEN) ws.close(code, reason); } catch {}
+            ws = null;
+            btn.textContent = '🎙️ Start';
+            statusEl.textContent = '중지됨';
+        }
+
+        function setupWS(mimeType) {
+            ws = new WebSocket(WS_URL);
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
+                console.log('[WS OPENED]', WS_URL);
+                statusEl.textContent = 'WebSocket 연결됨';
+                // 세션 시작 신호(서버가 옵션을 쓸 수 있게)
+                ws.send(JSON.stringify({
+                    type: 'start',
+                    mimeType,
+                    enablePartial: true,
+                    lang: 'ko' // 필요시 서버에서 사용
+                }));
+                // keepalive
+                keepaliveTimer = setInterval(() => {
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({ type: 'ping', t: Date.now() }));
+                    }
+                }, KEEPALIVE_SEC * 1000);
+            };
+
+            ws.onclose = (e) => {
+                console.log('[WS CLOSED]', e.code, e.reason);
+                statusEl.textContent = 'WebSocket 연결 종료';
+            };
+
+            ws.onerror = (e) => {
+                console.error('[WS ERROR]', e);
+                statusEl.textContent = 'WebSocket 에러';
+            };
+
+            ws.onmessage = (e) => {
+                let m;
+                try { m = JSON.parse(e.data); } catch { return; }
+
+                if (m.type === 'partial') {
+                    partials++;
+                    statusEl.textContent = '인식 중…';
+                    if (!subs.textContent.endsWith('\n') && subs.textContent.length > 0) {
+                        subs.textContent += '\n';
+                    }
+                    const lines = subs.textContent.split('\n');
+                    lines[lines.length - 1] = m.text;          // 마지막 줄을 덮어씀
+                    subs.textContent = lines.join('\n');
+                    scrollSubsToEnd();
+                    updateMeta();
+                } else if (m.type === 'final') {
+                    finals++;
+                    statusEl.textContent = '문장 확정';
+                    // 새로운 줄로 확정 문장 추가
+                    subs.textContent += (subs.textContent.endsWith('\n') ? '' : '\n') + m.text + '\n';
+                    scrollSubsToEnd();
+                    updateMeta();
+                } else if (m.type === 'stt_done') {
+                    console.log('[STT DONE]');
+                    statusEl.textContent = '완료';
+                    safeClose(1000, 'server done');
+                }
+            };
+            return ws;
+        }
+
+        async function startRecording() {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            micStream = stream;
+            const mimeType = pickMimeType();
+            if (!mimeType) {
+                alert('이 브라우저는 MediaRecorder audio/webm을 지원하지 않습니다.');
+                return;
+            }
+
+            setupWS(mimeType);
+
+            mediaRecorder = new MediaRecorder(stream, { mimeType });
+            mediaRecorder.onstart = () => {
+                startedAt = performance.now();
+                seq = 0; sentBytes = 0; dropped = 0; partials = 0; finals = 0;
+                subs.textContent = '';
+                statusEl.textContent = '녹음 시작';
+                updateMeta(`mime=${mimeType}`);
+                console.log('[REC START] mimeType =', mimeType);
+            };
+
+            mediaRecorder.ondataavailable = async (evt) => {
+                if (!evt.data || evt.data.size === 0) return;
+                if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+                // WebSocket 버퍼가 너무 쌓이면 청크 스킵(지연 누적 방지)
+                if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+                    dropped++;
+                    updateMeta('backpressure');
+                    return;
+                }
+
+                try {
+                    const buf = await evt.data.arrayBuffer();
+                    const header = new Uint8Array(8); // 8바이트 간단 헤더: [seq(uint32), size(uint32)]
+                    new DataView(header.buffer).setUint32(0, seq++, true);
+                    new DataView(header.buffer).setUint32(4, buf.byteLength, true);
+
+                    const packet = new Uint8Array(header.byteLength + buf.byteLength);
+                    packet.set(header, 0);
+                    packet.set(new Uint8Array(buf), header.byteLength);
+
+                    ws.send(packet);
+                    sentBytes += packet.byteLength;
+                    updateMeta();
+                } catch (err) {
+                    console.warn('[SEND ERROR]', err);
+                }
+            };
+
+            mediaRecorder.onstop = () => {
+                console.log('[REC STOP]');
+            };
+
+            mediaRecorder.start(CHUNK_MS); // 더 짧게 쪼개서 전송
+            btn.textContent = '⏹️ Stop';
+        }
+
+        async function stopRecordingGracefully() {
+            statusEl.textContent = '서버가 최종 인식 중…';
+            try {
+                // 추가 전송 중단
+                mediaRecorder && mediaRecorder.state === 'recording' && mediaRecorder.stop();
+                // 서버에 stop 신호
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'stop' }));
+                }
+                // 타임아웃: stt_done 못 받으면 강제 종료
+                stopTimeout = setTimeout(() => {
+                    console.warn('[TIMEOUT] stt_done not received, force close');
+                    safeClose(1000, 'timeout');
+                }, 10000);
+            } catch (e) {
+                console.error(e);
+                safeClose();
+            }
+        }
+
+        btn.onclick = async () => {
+            if (mediaRecorder && mediaRecorder.state === 'recording') {
+                await stopRecordingGracefully();
+                return;
+            }
+            try {
+                await startRecording();
+            } catch (err) {
+                console.error('[ERROR] 마이크 초기화 실패:', err);
+                alert('마이크 권한 또는 MediaRecorder 초기화에 실패했습니다.');
+            }
+        };
+
+        // 페이지 이탈/새로고침 시 정리
+        window.addEventListener('beforeunload', () => safeClose());
+    })();
+</script>
+</html>
